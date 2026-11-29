@@ -1,0 +1,19 @@
+name: 自动部署到 ECS
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 通过 SSH 触发服务器部署
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: 120.26.36.114
+          username: root
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
+          script: |
+            bash /root/auto-deploy.sh shuaishuaiBook
