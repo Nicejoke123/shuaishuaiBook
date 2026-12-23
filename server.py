@@ -1,4 +1,19 @@
-import os, json
+"""甩甩日程 数据服务：托管网页 + 多端同步接口。
+
+部署：阿里云 ECS（与持仓管家同一台机器）上跑 Docker 容器，数据存同机 MySQL 容器 cc-mysql。
+多端（小程序 + 网页）读写同一份 all.json 结构（{ "kb_xxx": "<JSON 字符串>" }）。
+
+接口（都要口令，?pwd= 或请求体里的 pwd）：
+  GET  /api/all          读全部键
+  POST /api/all          整份覆盖写入（body: {pwd, data:{k:v}}），客户端先合并再整份提交
+  POST /api/set          写单个键（body: {pwd, key, value}），旧版兼容
+  GET  /healthz          {ok, mode, keys}
+  GET  /version          运行中的版本（构建时间）
+"""
+
+import os
+import json
+
 import pymysql
 from flask import Flask, request, jsonify, send_from_directory
 
@@ -6,20 +21,74 @@ APP = Flask(__name__)
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data")
 DATA_FILE = os.path.join(DATA_DIR, "store.json")
+MAX_BODY = 4 * 1024 * 1024
+APP.config["MAX_CONTENT_LENGTH"] = MAX_BODY
 
-# 访问口令：发布时可通过环境变量 APP_PWD 覆盖；缺省使用下方默认值
+# 访问口令：生产环境通过容器环境变量 APP_PWD 注入（不要用仓库里的默认值）
 APP_PWD = os.environ.get("APP_PWD", "kb2026")
 
-# 数据库名：微信云托管不会自动注入库名，默认自建 shuaishuai，可用 MYSQL_DATABASE 覆盖
-DB_NAME = os.environ.get("MYSQL_DATABASE", "shuaishuai")
 
-# 只有配置了 MYSQL_ADDRESS 才走数据库；否则退回本地文件（仅兜底，重启会丢）
-USE_DB = bool(os.environ.get("MYSQL_ADDRESS"))
+# ===================== 数据库配置 =====================
+def _db_conf():
+    """优先 DB_* （与持仓管家一致），其次旧版 MYSQL_* 变量。"""
+    host = os.environ.get("DB_HOST") or os.environ.get("MYSQL_ADDRESS") or ""
+    port = 3306
+    if host and ":" in host:            # 兼容 host:port 写法
+        host, _, p = host.rpartition(":")
+        try:
+            port = int(p)
+        except ValueError:
+            port = 3306
+    if os.environ.get("DB_PORT"):
+        port = int(os.environ["DB_PORT"])
+    if "DB_PASSWORD" in os.environ:
+        pwd = os.environ.get("DB_PASSWORD", "")
+    else:
+        pwd = os.environ.get("MYSQL_PASSWORD", "")
+    return {
+        "host": host,
+        "port": port,
+        "user": os.environ.get("DB_USER") or os.environ.get("MYSQL_USERNAME") or "root",
+        "password": pwd,
+        "database": os.environ.get("DB_NAME") or os.environ.get("MYSQL_DATABASE") or "shuaishuai",
+    }
 
-# ===== 文件兜底（未配置 MySQL 时使用，数据非持久）=====
+
+USE_DB = bool(os.environ.get("DB_HOST") or os.environ.get("MYSQL_ADDRESS"))
+
+
+def _conn():
+    c = _db_conf()
+    return pymysql.connect(
+        host=c["host"], port=c["port"], user=c["user"], password=c["password"],
+        database=c["database"], charset="utf8mb4", autocommit=True, connect_timeout=5,
+    )
+
+
+_schema_ready = False
+
+
+def ensure_schema():
+    """建表（幂等）。库由部署时用 root 建好并授权给应用账号。"""
+    global _schema_ready
+    if _schema_ready:
+        return
+    conn = _conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS kv_store (
+                k VARCHAR(191) PRIMARY KEY,
+                v MEDIUMTEXT
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+    finally:
+        conn.close()
+    _schema_ready = True
+
+
+# ===================== 文件兜底（未配置 MySQL 时本地开发用） =====================
+STORE = {}
 if not USE_DB:
     os.makedirs(DATA_DIR, exist_ok=True)
-    STORE = {}
     if os.path.exists(DATA_FILE):
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
@@ -28,6 +97,12 @@ if not USE_DB:
             STORE = {}
 
 
+def persist_file():
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(STORE, f, ensure_ascii=False, indent=2)
+
+
+# ===================== 通用 =====================
 def pwd_ok():
     p = request.args.get("pwd")
     if p is None:
@@ -38,108 +113,108 @@ def pwd_ok():
     return p == APP_PWD
 
 
-def persist_file():
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(STORE, f, ensure_ascii=False, indent=2)
-
-
-# ===== MySQL =====
-def _conn(no_db=False):
-    addr = os.environ.get("MYSQL_ADDRESS", "127.0.0.1")
-    if ":" in addr:                       # 兼容  host:port 形式
-        host, _, port = addr.rpartition(":")
-        port = int(port)
-    else:
-        host, port = addr, 3306
-    return pymysql.connect(
-        host=host, port=port,
-        user=os.environ.get("MYSQL_USERNAME", "root"),
-        password=os.environ.get("MYSQL_PASSWORD", ""),
-        database=None if no_db else DB_NAME,
-        charset="utf8mb4", autocommit=True, connect_timeout=5,
-    )
-
-
-_seeded = False
-
-
-def ensure_db():
-    """建库建表（幂等），首次成功时把包内的 store.json 灌进库。"""
-    global _seeded
-    conn = _conn(no_db=True)
-    try:
-        with conn.cursor() as cur:
-            cur.execute(f"CREATE DATABASE IF NOT EXISTS `{DB_NAME}` CHARACTER SET utf8mb4")
-            cur.execute(f"USE `{DB_NAME}`")
-            cur.execute("""CREATE TABLE IF NOT EXISTS kv_store (
-                k VARCHAR(191) PRIMARY KEY,
-                v MEDIUMTEXT
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
-    finally:
-        conn.close()
-    if not _seeded:
-        _seed_if_empty()
-        _seeded = True
-
-
-def _seed_if_empty():
-    p = os.path.join(BASE, "store.json")
-    if not os.path.exists(p):
-        return
-    try:
-        with open(p, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return
-    conn = _conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM kv_store")
-            if cur.fetchone()[0] > 0:
-                return
-            for kk, vv in data.items():
-                cur.execute("INSERT IGNORE INTO kv_store (k, v) VALUES (%s, %s)",
-                            (kk, json.dumps(vv, ensure_ascii=False)))
-    finally:
-        conn.close()
+@APP.after_request
+def _headers(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @APP.route("/")
 def index():
-    return send_from_directory(BASE, "index.html")
-
-
-# 前端 COS 密钥外置文件（部署时把 config/cos.json 放进容器即可启用云同步；文件缺失 → 前端自动降级为纯本地）
-@APP.route("/config/<path:fn>")
-def config_file(fn):
-    return send_from_directory(os.path.join(BASE, "config"), fn)
-
-
-# ===== CORS：支持网页版从其它域名跨域调用（同源部署则无影响）=====
-@APP.after_request
-def _cors(resp):
-    resp.headers["Access-Control-Allow-Origin"] = "*"
-    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    resp = send_from_directory(BASE, "index.html")
+    resp.headers["Cache-Control"] = "no-cache"
     return resp
 
 
-@APP.route("/api/all", methods=["GET", "OPTIONS"])
+@APP.route("/healthz")
+def healthz():
+    if USE_DB:
+        try:
+            ensure_schema()
+            conn = _conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM kv_store")
+                    n = cur.fetchone()[0]
+            finally:
+                conn.close()
+            return jsonify(ok=True, mode="mysql", keys=n)
+        except Exception as e:                       # noqa: BLE001
+            return jsonify(ok=False, mode="mysql", error=str(e)[:200]), 500
+    return jsonify(ok=True, mode="file", keys=len(STORE))
+
+
+@APP.route("/version")
+def version():
+    try:
+        with open(os.path.join(BASE, "build-time.txt"), encoding="utf-8") as f:
+            build = f.read().strip()
+    except Exception:
+        build = ""
+    return jsonify(app="shuaishuaiBook", build=build)
+
+
+# ===================== 数据接口 =====================
+@APP.route("/api/all", methods=["GET", "POST", "OPTIONS"])
 def api_all():
     if request.method == "OPTIONS":
         return ("", 204)
     if not pwd_ok():
         return jsonify(error="unauthorized"), 401
+
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        data = body.get("data")
+        if not isinstance(data, dict):
+            return jsonify(error="missing data"), 400
+        # 与腾讯 COS 时代的 all.json 同构：键 → 字符串值
+        clean = {}
+        for k, v in data.items():
+            if not isinstance(k, str) or not k.startswith("kb_"):
+                return jsonify(error="bad key: %s" % str(k)[:50]), 400
+            clean[k] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        if USE_DB:
+            ensure_schema()
+            conn = _conn()
+            try:
+                conn.begin()
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM kv_store")
+                    if clean:
+                        cur.executemany("INSERT INTO kv_store (k, v) VALUES (%s, %s)",
+                                        [(k, json.dumps(v, ensure_ascii=False)) for k, v in clean.items()])
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        else:
+            STORE.clear()
+            STORE.update(clean)
+            persist_file()
+        return jsonify(ok=True, keys=len(clean))
+
     if USE_DB:
-        ensure_db()
+        ensure_schema()
         conn = _conn()
         try:
             with conn.cursor() as cur:
                 cur.execute("SELECT k, v FROM kv_store")
                 rows = cur.fetchall()
-            return jsonify({r[0]: json.loads(r[1]) for r in rows})
         finally:
             conn.close()
+        out = {}
+        for k, v in rows:
+            try:
+                out[k] = json.loads(v)
+            except Exception:
+                out[k] = v
+        return jsonify(out)
     return jsonify(STORE)
 
 
@@ -152,10 +227,10 @@ def api_set():
     d = request.get_json(silent=True) or {}
     k = d.get("key")
     v = d.get("value")
-    if k is None:
+    if not isinstance(k, str) or not k:
         return jsonify(error="missing key"), 400
     if USE_DB:
-        ensure_db()
+        ensure_schema()
         conn = _conn()
         try:
             with conn.cursor() as cur:
@@ -171,7 +246,7 @@ def api_set():
     STORE[k] = v
     try:
         persist_file()
-    except Exception as e:
+    except Exception as e:                        # noqa: BLE001
         return jsonify(error=str(e)), 500
     return jsonify(ok=True)
 

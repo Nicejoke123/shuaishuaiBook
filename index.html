@@ -294,7 +294,7 @@
 <body>
 <div class="orb a"></div><div class="orb b"></div><div class="orb c"></div>
 
-<!-- 访问口令遮罩（COS 直连后已不需要，保留结构隐藏） -->
+<!-- 访问口令遮罩：没有口令 / 口令错误时显示 -->
 <div class="pw-mask" id="pwMask" style="display:none">
   <div class="pw-card">
     <div class="pw-emoji">🔐</div>
@@ -776,7 +776,7 @@ function _lset(k,v){ try{ localStorage.setItem(_lsk(k), v); }catch(e){} }
 function apiUrl(p){ return API_BASE + p + (p.indexOf("?")>=0?"&":"?") + "pwd=" + encodeURIComponent(PWD); }
 
 // ============ 多端离线合并引擎（与小程序 utils/merge.js 同一份逻辑，由 _gen_web_engine.js 生成，勿手改！）============
-var KEY_TRASH_W = { tasks:"kb_trash_tasks", notes:"kb_trash_notes", custom:"kb_trash_custom", letters:"kb_trash_letters" };
+var KEY_TRASH_W = { tasks:"kb_trash_tasks", notes:"kb_trash_notes", custom:"kb_trash_custom", letters:"kb_trash_letters", terms:"kb_trash_terms" };
 
 function wNowSec(){ return Math.floor(Date.now()/1000); }
 
@@ -793,8 +793,8 @@ function wEntryMtime(it){
   return wParseTimeStr(it.time);
 }
 
-function wIsListKey(k){ return k === "kb_custom" || k === "kb_letters" || k.indexOf("kb_tasks_")===0 || k.indexOf("kb_notes_")===0; }
-function wListKind(k){ return k === "kb_custom" ? "custom" : (k === "kb_letters" ? "letters" : (k.indexOf("kb_tasks_")===0 ? "tasks" : "notes")); }
+function wIsListKey(k){ return k === "kb_custom" || k === "kb_letters" || k === "kb_terms" || k.indexOf("kb_tasks_")===0 || k.indexOf("kb_notes_")===0; }
+function wListKind(k){ return k === "kb_custom" ? "custom" : (k === "kb_letters" ? "letters" : (k === "kb_terms" ? "terms" : (k.indexOf("kb_tasks_")===0 ? "tasks" : "notes"))); }
 function wIsTrashKey(k){ return k===KEY_TRASH_W.tasks || k===KEY_TRASH_W.notes || k===KEY_TRASH_W.custom; }
 function wTrashKeyFor(kind){ return KEY_TRASH_W[kind]; }
 
@@ -834,6 +834,14 @@ function wParseTrash(val){
   var arr = wParseArr(val), map = {};
   arr.forEach(function(x){ if(x && x.id) map[x.id] = x.ts||0; });
   return { arr:arr, map:map };
+}
+
+// 列表"最后修改"的可靠取值：条目最大 mtime（没有条目时退回列表 t）
+// 不能直接用 t：旧格式补 id 时 t 会被刷成当前时间，会盖过整键删除标记
+function listMtime(val){
+  var p = wParseList(val), l = p[0], t = p[2]||0, mx = 0, i, m;
+  for(i=0;i<l.length;i++){ m = wEntryMtime(l[i]); if(m > mx) mx = m; }
+  return mx > 0 ? mx : t;
 }
 
 // 合并单个列表键
@@ -915,10 +923,25 @@ function wMergeList(localVal, cloudVal, localTrash, cloudTrash){
 // 全量合并：把 cloud(云端 all.json 对象) 合进 mem(本地对象，原地修改)
 // 返回 { merged: 是否有任何变化 }
 function wSyncMerge(mem, cloud){
-  var changed = false, k;
+  var changed = false, k, i;
   var allKeys = {};
   for(k in mem) allKeys[k] = true;
   for(k in cloud) allKeys[k] = true;
+
+  // 0) 整键删除标记（kb_trash_keys = [{key,ts}]）：两端并集，键墓碑 ts >= 列表最后修改 → 整键丢弃。
+  //    没有这条规则时，"本地独有→保留" 会把别的设备上删掉的数据当成离线新增再推回云端（复活）。
+  var keyTomb = {};
+  [mem, cloud].forEach(function(src){
+    wParseArr(src["kb_trash_keys"]).forEach(function(x){
+      if(x && x.key){ keyTomb[x.key] = Math.max(keyTomb[x.key]||0, x.ts||0); }
+    });
+  });
+  if(allKeys["kb_trash_keys"]){
+    var ktArr = [];
+    for(k in keyTomb) ktArr.push({ key:k, ts:keyTomb[k] });
+    var ktNew = JSON.stringify(ktArr);
+    if(mem["kb_trash_keys"] !== ktNew){ mem["kb_trash_keys"] = ktNew; changed = true; }
+  }
 
   // 1) 列表键（含只在一侧存在的）
   for(k in allKeys){
@@ -926,6 +949,14 @@ function wSyncMerge(mem, cloud){
     var lVal = (k in mem) ? mem[k] : null;
     var cVal = (k in cloud) ? cloud[k] : null;
     if(lVal === cVal) continue;
+    var kt = keyTomb[k];
+    // 整键删除：本地还留着删除前的旧副本 → 丢弃
+    if(lVal !== null && cVal === null && kt && kt >= listMtime(lVal)){
+      delete mem[k]; changed = true; continue;
+    }
+    // 整键删除：云端还有旧副本、本地没有 → 不收（并由 dirty 检查把删除推回云端）
+    if(lVal === null && cVal !== null && kt && kt >= listMtime(cVal)) continue;
+
     var tk = wTrashKeyFor(wListKind(k));
     var lt = (tk in mem) ? mem[tk] : undefined;
     var ct = (tk in cloud) ? cloud[tk] : undefined;
@@ -979,6 +1010,7 @@ function wSyncMerge(mem, cloud){
 
 
 // ============ 合并引擎结束 ============
+
 
 
 
@@ -1038,119 +1070,36 @@ function wRecordDelete(kind, key, it){
 }
 function wGetTrash(kind){ return wParseTrash(LS_get(wTrashKeyFor(kind))).arr; }
 
-// ============ 腾讯 COS 直连（取代 Flask 后端；与小程序共用同一份 all.json）============
-// 签名算法与小程序 utils/cos.js 逐字节一致（已对照官方 SDK 验证）
-// 密钥外置在 config/cos.json（本地文件，已 gitignore，不入仓库；避免 GitHub push protection 拦截）
-// 结构：{"secretId":"AKID...","secretKey":"..."}（可选 "endpoint" 覆盖）
-var COS_CFG = {
-  secretId: "",
-  secretKey: "",
-  bucket: "shuaishuai-kv-1488691057",
-  region: "ap-shanghai",
-  endpoint: "https://shuaishuai-kv-1488691057.cos.ap-shanghai.myqcloud.com"
-};
-function loadCosSecrets(){
-  return fetch("config/cos.json").then(function(r){
-    if(!r.ok) throw new Error("config/cos.json 加载失败: " + r.status);
+// ============ 阿里云 ECS 数据接口（同源 Flask + MySQL；与小程序共用同一份数据）============
+// 旧版直连腾讯 COS；现改为同源 /api/all：GET 读全部 key，POST 整份写回（body: {pwd, data: STORE}）。
+// 口令来自地址栏 ?pwd=…，不写进页面/仓库；没有口令时显示遮罩。
+var _authFailed = false;
+function apiFetchAll(){
+  return fetch(apiUrl("/api/all"), { cache: "no-store" }).then(function(r){
+    if(r.status === 401){ var er = new Error("unauthorized"); er.status = 401; throw er; }
+    if(!r.ok) throw new Error("HTTP " + r.status);
     return r.json();
-  }).then(function(c){
-    COS_CFG.secretId = c.secretId;
-    COS_CFG.secretKey = c.secretKey;
-    if(c.endpoint) COS_CFG.endpoint = c.endpoint;
-    return COS_CFG;
   });
 }
-var _cosSecretsReady = loadCosSecrets();   // file:// 打开时加载失败 → 云同步自动禁用（本地 localStorage 不受影响）
-var COS_DATA_KEY = "all.json";
-function _utf8Bytes(str){
-  var out = [];
-  for(var i=0;i<str.length;i++){
-    var c = str.charCodeAt(i);
-    if(c>=0xD800 && c<=0xDBFF && i+1<str.length){
-      var c2 = str.charCodeAt(i+1);
-      if(c2>=0xDC00 && c2<=0xDFFF){
-        var cp = 0x10000 + ((c-0xD800)<<10) + (c2-0xDC00);
-        out.push(0xF0|(cp>>18), 0x80|((cp>>12)&0x3F), 0x80|((cp>>6)&0x3F), 0x80|(cp&0x3F));
-        i++;
-        continue;
-      }
-    }
-    if(c<0x80) out.push(c);
-    else if(c<0x800) out.push(0xC0|(c>>6), 0x80|(c&0x3F));
-    else out.push(0xE0|(c>>12), 0x80|((c>>6)&0x3F), 0x80|(c&0x3F));
-  }
-  return out;
-}
-function _rotl32(x,n){ return (x<<n) | (x>>>(32-n)); }
-function _sha1Bytes(bytes){
-  var H=[0x67452301,0xEFCDAB89,0x98BADCFE,0x10325476,0xC3D2E1F0];
-  var l=bytes.length, i, j;
-  var total=((l+1+8+63)>>6)<<6;
-  var m=new Array(total);
-  for(i=0;i<l;i++) m[i]=bytes[i];
-  m[l]=0x80;
-  for(i=l+1;i<total-8;i++) m[i]=0;
-  var bitHi=Math.floor(l*8/4294967296), bitLo=(l*8)>>>0;
-  m[total-8]=(bitHi>>>24)&255; m[total-7]=(bitHi>>>16)&255; m[total-6]=(bitHi>>>8)&255; m[total-5]=bitHi&255;
-  m[total-4]=(bitLo>>>24)&255; m[total-3]=(bitLo>>>16)&255; m[total-2]=(bitLo>>>8)&255; m[total-1]=bitLo&255;
-  for(i=0;i<total;i+=64){
-    var w=new Array(80);
-    for(j=0;j<16;j++) w[j]=((m[i+j*4]<<24)|(m[i+j*4+1]<<16)|(m[i+j*4+2]<<8)|m[i+j*4+3])>>>0;
-    for(j=16;j<80;j++) w[j]=_rotl32((w[j-3]^w[j-8]^w[j-14]^w[j-16])>>>0,1);
-    var a=H[0],b=H[1],c=H[2],d=H[3],e=H[4];
-    for(j=0;j<80;j++){
-      var f,k;
-      if(j<20){ f=(b&c)|((~b)&d); k=0x5A827999; }
-      else if(j<40){ f=b^c^d; k=0x6ED9EBA1; }
-      else if(j<60){ f=(b&c)|(b&d)|(c&d); k=0x8F1BBCDC; }
-      else { f=b^c^d; k=0xCA62C1D6; }
-      var t=(_rotl32(a,5)+f+e+k+w[j])&0xFFFFFFFF;
-      e=d; d=c; c=_rotl32(b,30); b=a; a=t;
-    }
-    H[0]=(H[0]+a)&0xFFFFFFFF; H[1]=(H[1]+b)&0xFFFFFFFF; H[2]=(H[2]+c)&0xFFFFFFFF;
-    H[3]=(H[3]+d)&0xFFFFFFFF; H[4]=(H[4]+e)&0xFFFFFFFF;
-  }
-  var out=[];
-  for(i=0;i<5;i++) for(j=3;j>=0;j--) out.push((H[i]>>>(j*8))&255);
-  return out;
-}
-function _bytesToHex(b){ var s=""; for(var i=0;i<b.length;i++){ var h=(b[i]&255).toString(16); if(h.length<2)h="0"+h; s+=h; } return s; }
-function _sha1Hex(str){ return _bytesToHex(_sha1Bytes(_utf8Bytes(str))); }
-function _hmacSha1Hex(key, msg){
-  var k=_utf8Bytes(key);
-  if(k.length>64) k=_sha1Bytes(k);
-  while(k.length<64) k.push(0);
-  var inner=new Array(64), outer=new Array(64), i;
-  for(i=0;i<64;i++){ inner[i]=k[i]^0x36; outer[i]=k[i]^0x5C; }
-  return _bytesToHex(_sha1Bytes(outer.concat(_sha1Bytes(inner.concat(_utf8Bytes(msg))))));
-}
-function _cosAuth(method,path,query){
-  var now=Math.floor(Date.now()/1000);
-  var keyTime=now+";"+(now+900);
-  var host=COS_CFG.endpoint.replace(/^https?:\/\//,"");
-  var signKey=_hmacSha1Hex(COS_CFG.secretKey, keyTime);
-  var format=method.toLowerCase()+"\n"+path+"\n"+(query||"")+"\nhost="+host+"\n";
-  var stringToSign="sha1\n"+keyTime+"\n"+_sha1Hex(format)+"\n";
-  var sig=_hmacSha1Hex(signKey, stringToSign);
-  return "q-sign-algorithm=sha1&q-ak="+COS_CFG.secretId+"&q-sign-time="+keyTime+"&q-key-time="+keyTime+"&q-header-list=host&q-url-param-list=&q-signature="+sig;
-}
-function cosFetch(method,key,body){
-  var enc=encodeURIComponent(key);
-  return fetch(COS_CFG.endpoint+"/"+enc, {
-    method: method,
-    headers: { "Authorization": _cosAuth(method, "/"+enc, "") },
-    body: (method==="PUT") ? body : undefined
-  });
-}
-var _cosSync=null;
-function cosSaveAll(){   // 全量防抖写回（几 KB，500ms 合并一次）
-  clearTimeout(_cosSync);
-  _cosSync=setTimeout(function(){
+var _apiSync=null;
+function cloudSaveAll(){   // 全量防抖写回（几 KB，500ms 合并一次）
+  clearTimeout(_apiSync);
+  _apiSync=setTimeout(function(){
     setSyncState("syncing");
-    cosFetch("PUT", COS_DATA_KEY, JSON.stringify(STORE)).then(function(r){
-      if(r.ok) setSyncState("online"); else setSyncState("offline");
+    fetch(apiUrl("/api/all"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pwd: PWD, data: STORE })
+    }).then(function(r){
+      if(r.ok) setSyncState("online", Math.floor(Date.now()/1000));
+      else if(r.status===401){ _authFailed=true; showPwMask("口令不对，请重新输入"); setSyncState("offline"); }
+      else setSyncState("offline");
     }).catch(function(){ setSyncState("offline"); });
   }, 500);
+}
+function showPwMask(msg){
+  var el=document.getElementById("pwMask"); if(el) el.style.display="flex";
+  var e2=document.getElementById("pwErr"); if(e2) e2.textContent=msg||"";
 }
 // ---- 云端同步状态点（与小程序同款：绿=已连上 / 黄=同步中 / 红=未连上）----
 var _syncState="syncing", _syncTs=0;
@@ -1169,11 +1118,12 @@ document.addEventListener("click", function(e){
   var dot=e.target && e.target.closest ? e.target.closest("#syncDot") : null;
   if(dot) toast(syncStateText());
 });
-// ============ COS 直连结束 ============
+// ============ ECS 数据接口结束 ============
 
-// 启动：先用 localStorage 填充（保证刷新不丢），再用 COS 云端数据做「条目级合并」：
+// 启动：先用 localStorage 填充（保证刷新不丢），再拉云端做「条目级合并」：
 // 两边离线改动都保留（并集 + mtime 取胜），合并结果推回云端 → 所有设备最终一致
 function ensureLoaded(){
+  if(_authFailed) return Promise.resolve(STORE);
   if(!_loaded){
     try{
       for(var i=0;i<localStorage.length;i++){
@@ -1184,29 +1134,26 @@ function ensureLoaded(){
     wNormalizeAllLocal();   // 旧数据补确定性 id/mtime（离线可做，多端结果一致）
   }
   setSyncState("syncing");
-  return cosFetch("GET", COS_DATA_KEY).then(function(r){
-    if(!r.ok){ setSyncState("offline"); return null; }
-    return r.text();
-  }).then(function(t){
-    var d=null;
-    try{ d=t?JSON.parse(t):null; }catch(e){ d=null; }
-    if(d && typeof d==="object"){
+  return apiFetchAll().then(function(d){
+    if(d && typeof d==="object" && !(d instanceof Array)){
       var before = JSON.stringify(STORE);
       wSyncMerge(STORE, d);              // 条目级合并（原地改 STORE）
       for(var k in STORE){ _lset(k, STORE[k]); }
-      if(JSON.stringify(STORE) !== before) cosSaveAll();   // 有差异 → 推回云端
+      if(JSON.stringify(STORE) !== before) cloudSaveAll();   // 有差异 → 推回云端
     }
     setSyncState("online", Math.floor(Date.now()/1000));
     _loaded=true; return STORE;
-  }).catch(function(){ setSyncState("offline"); _loaded=true; return STORE; });
+  }).catch(function(e){
+    if(e && e.status===401){ _authFailed=true; showPwMask("口令不对，请重新输入"); }
+    setSyncState("offline"); _loaded=true; return STORE;
+  });
 }
-// 读取：内存优先（内存已含 localStorage 初始值）
 function LS_get(k){ return (k in STORE) ? STORE[k] : null; }
-// 写入：立刻落 localStorage（刷新不丢），再异步整份同步到 COS
+// 写入：立刻落 localStorage（刷新不丢），再异步整份同步到云端
 function LS_set(k,v){
   STORE[k]=v;
   _lset(k, v);
-  cosSaveAll();
+  cloudSaveAll();
 }
 function lsKey(id,kind){ return "kb_"+kind+"_"+id; }
 function readData(id,kind){
@@ -1321,8 +1268,9 @@ document.addEventListener("change", function(e){
 });
 
 function boot(){
-  // COS 直连：无需口令，直接拉云端数据
+  if(!PWD){ showPwMask(""); return; }    // 没有口令 → 先输入，不拉数据
   ensureLoaded().then(function(){
+    if(_authFailed) return;
     applyWeek(currentWeek()); renderCredits();   // 自动判断当前周并渲染对应课表
     var m=location.hash.match(/#course=([a-z]+)/); if(m&&courseById(m[1])) openCourse(m[1]);
   });
