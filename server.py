@@ -171,12 +171,12 @@ def api_all():
         data = body.get("data")
         if not isinstance(data, dict):
             return jsonify(error="missing data"), 400
-        # 与腾讯 COS 时代的 all.json 同构：键 → 字符串值
+        # 与腾讯 COS 时代的 all.json 同构：键 → 原值（绝大多数是字符串，个别是数字，保持类型不变）
         clean = {}
         for k, v in data.items():
             if not isinstance(k, str) or not k.startswith("kb_"):
                 return jsonify(error="bad key: %s" % str(k)[:50]), 400
-            clean[k] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            clean[k] = v
         if USE_DB:
             ensure_schema()
             conn = _conn()
