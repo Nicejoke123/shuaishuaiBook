@@ -1,0 +1,29 @@
+name: ECS 诊断（临时）
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 读取服务器部署现状
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: 120.26.36.114
+          username: root
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
+          script: |
+            echo '=== docker ps'
+            docker ps --format '{{.Names}} | {{.Image}} | {{.Status}} | {{.Ports}}'
+            echo '=== docker networks'
+            docker network ls
+            echo '=== auto-deploy.sh (sanitized)'
+            sed -E 's/([A-Za-z0-9_]*(PASSWORD|PASS|PWD|SECRET|TOKEN|_KEY)[A-Za-z0-9_]*[=:]+)[^ ]+/\1***/g' /root/auto-deploy.sh
+            echo '=== /root listing'
+            ls -la /root | grep -i -E 'shuai|auto|deploy' | head -40
+            echo '=== shuaishuai container env names'
+            docker ps --format '{{.Names}}' | grep -i -E 'shuai|book' | while read n; do echo "-- $n"; docker inspect "$n" | jq -r '.[0].Config.Env[]' | cut -d= -f1; docker inspect "$n" | jq -r '.[0].Mounts[] | .Source + " -> " + .Destination'; done
+            echo '=== mysql container env names'
+            docker inspect cc-mysql | jq -r '.[0].Config.Env[]' | cut -d= -f1 | head -30
